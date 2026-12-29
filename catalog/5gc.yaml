@@ -112,19 +112,6 @@ schema:
           type: string
           description: UPF datapath for instances that set none; dpdk attaches both sides through SR-IOV
           enum: [af_packet, dpdk]
-        helm:
-          type: object
-          description: Helm chart reference for additional UPFs (bess-upf)
-          properties:
-            local_charts:
-              type: boolean
-              description: Use local charts instead of fetching from a registry
-            chart_ref:
-              type: string
-              description: Chart registry reference or local chart path
-            chart_version:
-              type: string
-              description: Chart version constraint
         values_file:
           type: string
           description: Helm values file path for additional UPFs
@@ -147,6 +134,12 @@ schema:
                   ip:
                     type: string
                     description: The UPF's address on that network; defaults to the subnet's third address
+                  iface:
+                    type: string
+                    description: >-
+                      Interface on the UPF's node, only with a node other than the
+                      master; defaults to the network's, then to that node's
+                      default-route interface
               core:
                 type: object
                 description: The UPF's N6 side
@@ -157,6 +150,12 @@ schema:
                   ip:
                     type: string
                     description: The UPF's address on that network; defaults to the subnet's third address
+                  iface:
+                    type: string
+                    description: >-
+                      Interface on the UPF's node, only with a node other than the
+                      master; defaults to the network's, then to that node's
+                      default-route interface
               ue_ip_pool:
                 type: string
                 description: UE address pool in CIDR notation; defaults to 192.168.100.0/24 for 'default', required otherwise
@@ -171,6 +170,55 @@ schema:
                 type: string
                 description: Datapath for this UPF; defaults to core.upf.mode
                 enum: [af_packet, dpdk]
+              node:
+                type: string
+                description: >-
+                  Inventory name of the cluster node this UPF runs on; the master
+                  when unset. Not for 'default'; af_packet with macvlan only on
+                  nodes other than the master.
+              slice:
+                type: object
+                description: >-
+                  Slice this UPF serves and its subscribers, provisioned by a
+                  simapp that 5gc-upf-install deploys with the UPF. Not for
+                  'default'. The UPF's dnn must then be
+                  a Network Identifier alone, without an Operator Identifier.
+                properties:
+                  sst:
+                    type: integer
+                    description: Slice/Service Type, 0 to 255
+                  sd:
+                    type: string
+                    description: Slice Differentiator, 6 hexadecimal digits; unset for none
+                  imsi-start:
+                    type: string
+                    description: First IMSI, 15 digits; the range must be in none of the core's device groups
+                  imsi-end:
+                    type: string
+                    description: Last IMSI, 15 digits
+                  msisdn-start:
+                    type: string
+                    description: First MSISDN, as msisdn-<digits>; unset for none
+                  msisdn-end:
+                    type: string
+                    description: Last MSISDN; as many as there are IMSIs
+                  opc:
+                    type: string
+                    description: OPc of every subscriber, 32 hexadecimal digits
+                  key:
+                    type: string
+                    description: Permanent key K of every subscriber, 32 hexadecimal digits
+                  sequenceNumber:
+                    type: string
+                    description: Initial sequence number, 12 hexadecimal digits
+                  plmn:
+                    type: object
+                    description: PLMN as {mcc, mnc}; defaults to 001/01
+                  gnbs:
+                    type: array
+                    description: gNBs as {name, tac}; defaults to gnb1 (TAC 1) and gnb2 (TAC 2)
+                    items:
+                      type: object
     amf:
       type: object
       description: AMF connectivity settings

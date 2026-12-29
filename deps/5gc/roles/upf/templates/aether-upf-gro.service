@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026-present Intel Corporation
+# SPDX-License-Identifier: Apache-2.0
+#
+# GRO off on the interfaces the UPFs on this node attach through. Installed and
+# removed by the 5gc/upf role.
+
+[Unit]
+Description=Aether UPF interfaces without GRO
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+{% for i in upf_gro_off %}
+ExecStart=/usr/sbin/ethtool -K {{ i }} gro off
+{% endfor %}
+{% for i in upf_gro_off %}
+ExecStop=-/usr/sbin/ethtool -K {{ i }} gro on
+{% endfor %}
+
+[Install]
+WantedBy=multi-user.target

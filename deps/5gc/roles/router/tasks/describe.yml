@@ -23,8 +23,8 @@
   ansible.builtin.set_fact:
     router_networks: "{{ upf_networks.values() | selectattr('host_gateway') | list }}"
     router_parents: "{{ upf_networks.values() | selectattr('host_gateway') | map(attribute='parent') | unique | list }}"
-    router_vlans: "{{ upf_networks.values() | rejectattr('vlan', 'none') | list }}"
-    router_base_ifaces: "{{ upf_networks.values() | map(attribute='iface') | unique | list }}"
+    router_vlans: "{{ upf_networks.values() | selectattr('on_master') | rejectattr('vlan', 'none') | list }}"
+    router_base_ifaces: "{{ upf_networks.values() | selectattr('on_master') | map(attribute='iface') | unique | list }}"
     router_nat_instances: "{{ upf_instances.values() | selectattr('builtin') | selectattr('core.host_gateway') | list }}"
   when: inventory_hostname in groups['master_nodes']
 

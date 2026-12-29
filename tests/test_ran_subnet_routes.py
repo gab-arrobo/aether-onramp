@@ -25,10 +25,11 @@ from upf_networks import resolve_upf_networks  # noqa: E402
 
 TEMPLATES = [
     ("deps/5gc/roles/core/templates/sdcore-5g-values.yaml", ("omec-user-plane", "config", "upf")),
-    ("deps/5gc/roles/upf/templates/upf-5g-values.yaml", ("config", "upf")),
+    ("deps/5gc/roles/upf/templates/upf-5g-values.yaml", ("omec-user-plane", "config", "upf")),
     ("deps/4gc/roles/core/templates/radio-4g-values.yaml", ("omec-user-plane", "config", "upf")),
 ]
 HOST = {"ansible_default_ipv4": {"address": "10.10.1.10"}, "ansible_host": "10.10.1.10"}
+HOST["upf_node"] = dict(HOST)  # the additional UPFs' template reads these from the UPF's node
 
 
 def upf_block(path):

@@ -1,0 +1,37 @@
+---
+
+# Remove the slice and device group of every configured additional UPF from the
+# SD-Core webui, where its simapp leaves them. Best effort: the core may be gone
+# already.
+- name: remove the slices and device groups of the additional UPFs
+  block:
+    - name: look up the SD-Core webui
+      include_tasks: roles/upf/tasks/webui.yml
+
+    - name: list the webui's network slices and device groups
+      uri:
+        url: "{{ upf_webui_url }}/config/v1/{{ item }}"
+        use_proxy: false
+      loop: [network-slice, device-group]
+      register: upf_webui_names
+      when: upf_webui_url != ''
+
+    # The slices go first: that is what takes the subscribers off the slice.
+    - name: delete the slice and the device group of each additional UPF
+      uri:
+        url: "{{ upf_webui_url }}/config/v1/{{ item.0.item }}/aether-upf-{{ item.1.key }}"
+        method: DELETE
+        use_proxy: false
+        timeout: 120
+      loop: "{{ upf_webui_names.results | product(additional_upfs) | list }}"
+      loop_control:
+        label: "{{ item.0.item }} aether-upf-{{ item.1.key }}"
+      when: ('aether-upf-' ~ item.1.key) in (item.0.json | default([], true))
+      changed_when: true
+  rescue:
+    - name: note that the webui could not be cleaned up
+      debug:
+        msg: >-
+          Could not remove the additional UPFs' slices from the SD-Core webui:
+          {{ ansible_failed_result.msg | default('see the failure above') }}. If the core is still
+          installed, delete the aether-upf-<name> slices and device groups there.

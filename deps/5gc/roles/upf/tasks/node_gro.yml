@@ -1,0 +1,109 @@
+---
+
+# Turn GRO off, now and at boot, on the interfaces UPFs on this node attach
+# through, with a unit that turns it back on when stopped. Runs on every host
+# and acts on those that are the `node` of a UPF other than the master (where
+# the router role does this), and on those that were on the previous install.
+# The unit lists only interfaces that had GRO on, so others are left alone.
+
+- name: read this node's GRO unit from a previous install
+  slurp:
+    src: /etc/systemd/system/aether-upf-gro.service
+  register: upf_gro_unit
+  failed_when: false
+  become: true
+
+- name: list the interfaces UPFs on this node attach through
+  set_fact:
+    upf_gro_attached: >-
+      {%- set out = [] -%}
+      {%- if upf_gro_wanted | default(true) | bool -%}
+      {%- for u in hostvars[groups['master_nodes'] | first].upf_instances.values() if u.remote and u.node == inventory_hostname -%}
+      {%- for i in [u.access.iface, u.core.iface] if i not in out -%}{%- set _ = out.append(i) -%}{%- endfor -%}
+      {%- endfor -%}
+      {%- endif -%}
+      {{ out }}
+    upf_gro_previous: "{{ upf_gro_unit.content | default('') | b64decode | regex_findall('(?m)^ExecStart=/usr/sbin/ethtool -K (\\S+) gro off$') }}"
+
+# Packets of a VLAN are merged on the interface beneath it, so that is the one
+# to change, as the router role does on the master.
+- name: look up what those interfaces are
+  command:
+    argv: [ip, -j, -d, link, show, dev, "{{ item }}"]
+  loop: "{{ upf_gro_attached }}"
+  register: upf_gro_links
+  changed_when: false
+
+- name: list the interfaces to turn GRO off on
+  set_fact:
+    upf_gro_ifaces: >-
+      {%- set out = [] -%}
+      {%- for r in upf_gro_links.results | default([]) -%}
+      {%- set link = r.stdout | from_json | first -%}
+      {%- set i = link.link if (link.linkinfo | default({})).info_kind | default('') == 'vlan' else r.item -%}
+      {%- if i not in out -%}{%- set _ = out.append(i) -%}{%- endif -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: read the GRO setting of those interfaces
+  command:
+    argv: [ethtool, -k, "{{ item }}"]
+  loop: "{{ upf_gro_ifaces }}"
+  register: upf_gro_settings
+  changed_when: false
+  become: true
+
+- name: list the interfaces the GRO unit has to cover
+  set_fact:
+    upf_gro_off: >-
+      {%- set out = [] -%}
+      {%- for r in upf_gro_settings.results | default([])
+            if r.item in upf_gro_previous or r.stdout is search('(?m)^generic-receive-offload: on') -%}
+      {%- set _ = out.append(r.item) -%}
+      {%- endfor -%}
+      {{ out }}
+
+- name: stop the GRO unit of the previous install where no UPF needs it any more
+  systemd:
+    name: aether-upf-gro.service
+    enabled: false
+    state: stopped
+  when:
+    - upf_gro_unit.content is defined
+    - upf_gro_off | length == 0
+  failed_when: false
+  become: true
+
+- name: remove the GRO unit where no UPF needs it any more
+  file:
+    path: /etc/systemd/system/aether-upf-gro.service
+    state: absent
+  when:
+    - upf_gro_unit.content is defined
+    - upf_gro_off | length == 0
+  become: true
+
+- name: install the GRO unit for the UPFs on this node
+  when: upf_gro_off | length > 0
+  become: true
+  block:
+    # Stopped first, so an interface no longer listed gets its GRO back.
+    - name: stop the GRO unit of the previous install
+      systemd:
+        name: aether-upf-gro.service
+        state: stopped
+      when:
+        - upf_gro_unit.content is defined
+        - upf_gro_previous | difference(upf_gro_off) | length > 0
+
+    - name: copy aether-upf-gro.service
+      template:
+        src: roles/upf/templates/aether-upf-gro.service
+        dest: /etc/systemd/system/aether-upf-gro.service
+
+    - name: enable and start aether-upf-gro.service
+      systemd:
+        name: aether-upf-gro.service
+        enabled: true
+        state: restarted
+        daemon_reload: true

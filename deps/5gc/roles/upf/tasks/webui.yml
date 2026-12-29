@@ -1,0 +1,20 @@
+---
+
+# Set upf_webui_url to the base URL of the SD-Core webui, or to '' when the core
+# has none. It is the Service's cluster address, which the master reaches; calls
+# must bypass any HTTP proxy, as Python's no_proxy does not understand CIDRs.
+
+- name: look up the SD-Core webui Service
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Service
+    namespace: aether-5gc
+    name: webui
+  register: upf_webui_service
+
+- name: set the SD-Core webui URL
+  set_fact:
+    upf_webui_url: >-
+      {%- for s in upf_webui_service.resources | default([]) -%}
+      http://{{ s.spec.clusterIP }}:{{ s.spec.ports | selectattr('name', 'equalto', 'urlport-http') | map(attribute='port') | first | default(5000) }}
+      {%- endfor -%}

@@ -9,7 +9,8 @@
     tasks_from: upf_networks.yml
 
 # Every instance other than `default` (the built-in UPF, rendered into the
-# sd-core release by 5gc/core) is deployed here as its own bess-upf release.
+# sd-core release by 5gc/core) is deployed here as its own release of the
+# sd-core chart, with only the UPF and the simapp for its slice enabled.
 - name: list the additional UPF instances
   ansible.builtin.set_fact:
     additional_upfs: "{{ upf_instances | dict2items | rejectattr('value.builtin') | list }}"
@@ -45,6 +46,84 @@
     name: preflight
     tasks_from: sriov_upf_pools.yml
 
+- name: refuse a chart for the additional UPFs alone
+  fail:
+    msg: >-
+      core.upf.helm is no longer used: additional UPFs are deployed with the sd-core chart of core.helm,
+      in the version of the core. Remove core.upf.helm from the vars file.
+  when:
+    - inventory_hostname in groups['master_nodes']
+    - core.upf.helm is defined
+
+# Helm does not let one release take over the resources of another.
+- name: look for UPFs deployed with the bess-upf chart
+  kubernetes.core.helm_info:
+    name: bess-upf
+    release_namespace: aether-upf-{{ item.key }}
+  loop: "{{ additional_upfs }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: upf_old_releases
+  when: inventory_hostname in groups['master_nodes']
+
+- name: fail when a UPF was deployed with the bess-upf chart
+  fail:
+    msg: >-
+      UPF {{ item.item.key }} was deployed by an older OnRamp, as Helm release bess-upf in namespace
+      aether-upf-{{ item.item.key }}. Run make aether-remove-upfs first, then install it again.
+  loop: "{{ upf_old_releases.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.key | default('') }}"
+  when:
+    - inventory_hostname in groups['master_nodes']
+    - item.status is defined
+
+# A UPF with a `node` is bound to it by the node's hostname label, which is
+# the inventory name on clusters OnRamp builds but need not be on others.
+- name: look up the node of each additional UPF that names one
+  kubernetes.core.k8s_info:
+    api_version: v1
+    kind: Node
+    name: "{{ item }}"
+  loop: "{{ additional_upfs | map(attribute='value') | selectattr('remote') | map(attribute='node') | unique | list }}"
+  register: upf_node_objects
+  when: inventory_hostname in groups['master_nodes']
+
+- name: fail where a UPF's node is not in the cluster
+  ansible.builtin.fail:
+    msg: >-
+      core.upf.instances: node '{{ item.item }}' is not a node of the Kubernetes cluster
+      (kubectl get nodes). The inventory name must be the Kubernetes node name.
+  loop: "{{ upf_node_objects.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item | default('') }}"
+  when:
+    - inventory_hostname in groups['master_nodes']
+    - item.resources | default([]) | length == 0
+
+# A slice is provisioned in the core's webui, so stop before anything is
+# deployed when there is none.
+- name: look up the SD-Core webui
+  include_tasks: roles/upf/tasks/webui.yml
+  when:
+    - inventory_hostname in groups['master_nodes']
+    - additional_upfs | map(attribute='value') | selectattr('slice') | list | length > 0
+
+- name: fail when a slice cannot be provisioned because the core is not installed
+  fail:
+    msg: >-
+      The SD-Core webui (Service webui in namespace aether-5gc) was not found, so the slices in
+      core.upf.instances cannot be provisioned. Install the core first (make 5gc-install).
+  when:
+    - inventory_hostname in groups['master_nodes']
+    - upf_webui_url is defined
+    - upf_webui_url == ''
+
+# The router role does this on the master. GRO would hand the UPF merged
+# packets larger than the MTU, on whichever node it runs.
+- name: turn GRO off on the interfaces of UPFs on this node
+  import_tasks: roles/upf/tasks/node_gro.yml
+
 - name: remove /tmp/upf-[].yaml
   file:
     path: "/tmp/upf-{{ item.key }}.yaml"
@@ -58,24 +137,70 @@
   template:
     src: "{{ ROOT_DIR }}/{{ core.upf.values_file }}"
     dest: /tmp/upf-{{ item.key }}.yaml
+    mode: '0600'
+  diff: false # the keys of the subscribers
   vars:
     upf: "{{ item.value }}"
+    provisioned_at: "{{ now(utc=true).strftime('%Y%m%dT%H%M%SZ') }}"
+    upf_node: "{{ hostvars[item.value.node] }}"
+    upf_node_label: >-
+      {{ (upf_node_objects.results | default([]) | selectattr('item', 'equalto', item.value.node) | map(attribute='resources') | first | default([{}], true)
+          | first).metadata.labels['kubernetes.io/hostname'] | default(item.value.node) }}
   loop: "{{ additional_upfs }}"
   loop_control:
     label: "{{ item.key }}"
   when: inventory_hostname in groups['master_nodes']
 
-- name: update helm dependencies
-  command:
-    argv:
-      - helm
-      - dep
-      - up
-      - "{{ core.upf.helm.chart_ref }}"
-  when: inventory_hostname in groups['master_nodes'] and core.upf.helm.local_charts
+# The sd-core chart enables the whole core by default, and ignores the values
+# of a file written for the bess-upf chart.
+- name: read back the values of each additional UPF
+  slurp:
+    src: /tmp/upf-{{ item.key }}.yaml
+  loop: "{{ additional_upfs }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: upf_values
+  no_log: true
+  when: inventory_hostname in groups['master_nodes']
+
+- name: check that the values deploy a UPF and not a core
+  assert:
+    that:
+      - (values['5g-control-plane'] | default({})).enable5G | default(true) is false
+      - "'omec-sub-provision' in values"
+      - "'omec-user-plane' in values"
+    fail_msg: >-
+      {{ core.upf.values_file }} is not for the sd-core chart: it has to set 5g-control-plane.enable5G to
+      false, and have the sections omec-sub-provision and omec-user-plane, the latter with what the file
+      held for the bess-upf chart. See deps/5gc/roles/upf/templates/upf-5g-values.yaml.
+    quiet: true
+  vars:
+    values: "{{ upf_values.results[index].content | b64decode | from_yaml }}"
+  loop: "{{ additional_upfs | map(attribute='key') | list }}"
+  loop_control:
+    index_var: index
+  when: inventory_hostname in groups['master_nodes']
+
+# 5gc/core copies a local chart to the master and fetches its dependencies there.
+- name: look for the core's copy of the local sd-core chart
+  stat:
+    path: "/tmp/sdcore-helm-charts/{{ core.helm.chart_ref | basename }}/Chart.yaml"
+  register: upf_local_chart
+  when: inventory_hostname in groups['master_nodes'] and core.helm.local_charts
+
+- name: fail when the core has not copied the local sd-core chart
+  fail:
+    msg: >-
+      core.helm.local_charts is set, but /tmp/sdcore-helm-charts/{{ core.helm.chart_ref | basename }} is
+      not on the master. Run make 5gc-core-install, which copies the chart there.
+  when:
+    - inventory_hostname in groups['master_nodes']
+    - core.helm.local_charts
+    - not upf_local_chart.stat.exists
 
 - set_fact:
-    upf_helm_requires_repo_update: "{{ (not core.upf.helm.local_charts) and not (core.upf.helm.chart_ref is match('^oci://')) }}"
+    upf_chart_ref: "{{ ('/tmp/sdcore-helm-charts/' ~ (core.helm.chart_ref | basename)) if core.helm.local_charts else core.helm.chart_ref }}"
+    upf_helm_requires_repo_update: "{{ (not core.helm.local_charts) and not (core.helm.chart_ref is match('^oci://')) }}"
   when: inventory_hostname in groups['master_nodes']
 
 # Each additional UPF's route and NAT live in a unit of its own, installed and
@@ -154,17 +279,55 @@
 - name: deploy upf
   kubernetes.core.helm:
     update_repo_cache: "{{ upf_helm_requires_repo_update }}"
-    name: bess-upf
+    name: upf
     release_namespace: aether-upf-{{ item.key }}
     create_namespace: true
-    chart_ref: "{{ core.upf.helm.chart_ref }}"
-    chart_version: "{{ core.upf.helm.chart_version if core.upf.helm.local_charts == false else omit }}"
+    chart_ref: "{{ upf_chart_ref }}"
+    chart_version: "{{ core.helm.chart_version if core.helm.local_charts == false else omit }}"
     values_files:
       - /tmp/upf-{{ item.key }}.yaml
     wait: true
-    wait_timeout: "1m30s"
+    wait_timeout: "5m0s"
     force: true
   loop: "{{ additional_upfs }}"
+  loop_control:
+    label: "{{ item.key }}"
+  when: inventory_hostname in groups['master_nodes']
+
+# The simapp in each release provisions the UPF's slice on its own, and only
+# tells in its log when the webui refuses something.
+- name: wait for the slice of each additional UPF
+  uri:
+    url: "{{ upf_webui_url }}/config/v1/network-slice/aether-upf-{{ item.key }}"
+    use_proxy: false
+  loop: "{{ additional_upfs | selectattr('value.slice') | list }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: upf_slices
+  until: upf_slices.status | default(0) == 200
+  retries: 24
+  delay: 5
+  failed_when: false
+  when: inventory_hostname in groups['master_nodes']
+
+- name: fail when a slice was not provisioned
+  fail:
+    msg: >-
+      The SD-Core webui has no slice aether-upf-{{ item.item.key }}. See why in the log of the simapp that
+      provisions it: kubectl logs -n aether-upf-{{ item.item.key }} deployment/simapp
+  loop: "{{ upf_slices.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item.key | default('') }}"
+  when:
+    - inventory_hostname in groups['master_nodes']
+    - item.status | default(0) != 200
+
+- name: note additional UPFs that get no traffic yet
+  debug:
+    msg: >-
+      UPF {{ item.key }} is deployed, but core.upf.instances.{{ item.key }}.slice is not set, so nothing
+      was provisioned for it: bind it to a device group and slice through the SD-Core webui.
+  loop: "{{ additional_upfs | rejectattr('value.slice') | list }}"
   loop_control:
     label: "{{ item.key }}"
   when: inventory_hostname in groups['master_nodes']

@@ -37,8 +37,19 @@ _IFNAMSIZ = 15
 _NETWORK_KEYS = {"iface", "vlan", "subnet", "gateway", "attach", "resource_name", "ran_subnet"}
 # set only by _translate_retired: the host-gateway address an older install used
 _PRIVATE_NETWORK_KEYS = {"_gateway_address"}
-_INSTANCE_KEYS = {"access", "core", "ue_ip_pool", "dnn", "mode"}
-_SIDE_KEYS = {"network", "ip"}
+_INSTANCE_KEYS = {"access", "core", "ue_ip_pool", "dnn", "mode", "node", "slice"}
+_SIDE_KEYS = {"network", "ip", "iface"}
+# The slice of an additional UPF; its subscribers are described as in simapp.
+_SLICE_STRINGS = {  # key -> (pattern, what it is); all but the MSISDNs are required
+    "imsi-start": (r"[0-9]{15}", "15 digits"),
+    "imsi-end": (r"[0-9]{15}", "15 digits"),
+    "msisdn-start": (r"msisdn-[0-9]{5,15}", "msisdn-<5 to 15 digits>"),
+    "msisdn-end": (r"msisdn-[0-9]{5,15}", "msisdn-<5 to 15 digits>"),
+    "opc": (r"[0-9A-Fa-f]{32}", "32 hexadecimal digits"),
+    "key": (r"[0-9A-Fa-f]{32}", "32 hexadecimal digits"),
+    "sequenceNumber": (r"[0-9A-Fa-f]{12}", "12 hexadecimal digits"),
+}
+_SLICE_KEYS = {"sst", "sd", "plmn", "gnbs"} | set(_SLICE_STRINGS)
 
 _ATTACH = ("macvlan", "host-device")
 _MODES = ("af_packet", "dpdk")
@@ -50,7 +61,7 @@ _NETWORK_DEFAULTS = {
     "core": {"subnet": "192.168.250.0/24", "resource_name": "intel.com/intel_sriov_vfio_core"},
 }
 # The built-in UPF. It is rendered into the sd-core release rather than
-# deployed as its own bess-upf release, and it always exists.
+# deployed as a release of its own, and it always exists.
 _BUILTIN = "default"
 _BUILTIN_UE_POOL = "192.168.100.0/24"
 # The DNN a UPF's ue_ip_pool belongs to. The UPF keeps one pool per DNN and picks
@@ -280,6 +291,67 @@ def _resolve_network(name, raw, default_iface, role, mode, ran_subnets, require_
     }
 
 
+def _slice(raw, path):
+    """Check the slice of an additional UPF and return its S-NSSAI.
+
+    simapp provisions it, from templates/upf-5g-values.yaml of the 5gc/upf role.
+    This catches what would only show in the log of simapp, above all a number
+    left unquoted: with leading zeros it is octal to YAML. The rest of the slice
+    is left out of the result, and the values out of the errors, since the keys
+    are among them.
+    """
+    raw = _dict(raw, path)
+    _reject_unknown(raw, _SLICE_KEYS, path)
+    sst, sd = raw.get("sst"), raw.get("sd")
+    if isinstance(sst, bool) or not isinstance(sst, int) or not 0 <= sst <= 255:
+        _err(path + ".sst", "%r is not a Slice/Service Type between 0 and 255" % (sst,))
+    if sd is not None and (not isinstance(sd, str) or not re.fullmatch(r"[0-9A-Fa-f]{6}", sd) or sd.lower() == "ffffff"):
+        _err(path + ".sd", "%r is not a quoted string of 6 hexadecimal digits other than ffffff; leave sd out for a slice without one" % (sd,))
+    for key, (pattern, what) in _SLICE_STRINGS.items():
+        if key.startswith("msisdn-") and not {"msisdn-start", "msisdn-end"} & set(raw):
+            continue
+        if not isinstance(raw.get(key), str) or not re.fullmatch(pattern, raw[key]):
+            _err("%s.%s" % (path, key), "must be a quoted string of %s" % what)
+    if raw["imsi-end"] < raw["imsi-start"]:
+        _err(path + ".imsi-end", "is before imsi-start")
+    return {"sst": sst, "sd": sd or ""}
+
+
+def _instance_node(name, raw, mode, master, nodes, strict):
+    """The inventory host a UPF runs on, and whether that is not the master."""
+    path = "core.upf.instances.%s.node" % name
+    node = raw.get("node")
+    if node is None:
+        return master, False
+    if name == _BUILTIN:
+        _err(path, "the built-in UPF runs on the master; only additional UPFs take a node")
+    if not isinstance(node, str) or not node:
+        _err(path, "%r is not the inventory name of a cluster node" % (node,))
+    remote = node != master
+    if strict and nodes is not None and node not in nodes:
+        _err(path, "'%s' is not a cluster node of the inventory ([master_nodes] or [worker_nodes]): %s" % (node, ", ".join(sorted(nodes))))
+    if remote and mode == "dpdk":
+        _err(path, "a dpdk UPF runs on the master, whose SR-IOV devices the install validates; use af_packet on '%s'" % node)
+    return node, remote
+
+
+def _node_iface(side, side_path, net, net_raw, node, nodes, strict):
+    """The interface a UPF on a node other than the master attaches through.
+
+    The network is the same L2 the master is on, but the NIC that reaches it
+    may have another name there: the side's own `iface`, else the one the
+    network names, else that node's default-route interface.
+    """
+    if side["iface"]:
+        return side["iface"]
+    if net_raw.get("iface"):
+        return net["parent"]
+    iface = (nodes or {}).get(node) or ""
+    if not iface and strict:
+        _err(side_path + ".iface", "not set, and node '%s' has no IPv4 default route to derive it from" % node)
+    return "%s.%d" % (iface, net["vlan"]) if iface and net["vlan"] is not None else iface
+
+
 def _instance_sides(name, raw, default_mode):
     """First pass over an instance: which networks it uses, and how."""
     path = "core.upf.instances.%s" % name
@@ -294,7 +366,7 @@ def _instance_sides(name, raw, default_mode):
     for side in ("access", "core"):
         side_raw = _dict(raw.get(side), "%s.%s" % (path, side))
         _reject_unknown(side_raw, _SIDE_KEYS, "%s.%s" % (path, side))
-        sides[side] = {"network": str(side_raw.get("network", side)), "ip": side_raw.get("ip")}
+        sides[side] = {"network": str(side_raw.get("network", side)), "ip": side_raw.get("ip"), "iface": side_raw.get("iface")}
     if sides["access"]["network"] == sides["core"]["network"]:
         _err(path, "access and core must use different networks (both use '%s')" % sides["access"]["network"])
     return mode, sides
@@ -360,7 +432,7 @@ _RETIRED_UPF = ("access_subnet", "core_subnet", "multihop_gnb", "access_overlay"
                 "core_resource_name", "access_cni_plugin", "core_cni_plugin", "default_upf", "additional_upfs")
 
 
-def resolve_upf_networks(core, default_iface="", ran_subnets=None, strict=True):
+def resolve_upf_networks(core, default_iface="", ran_subnets=None, strict=True, master="", nodes=None):
     """Return {'networks': {...}, 'instances': {...}} for the `core` dict.
 
     `default_iface` is the host's default-route interface, used for any
@@ -372,6 +444,12 @@ def resolve_upf_networks(core, default_iface="", ran_subnets=None, strict=True):
     on hosts that may have no default route, and a config still written with
     the retired keys is translated rather than ignored, so cleanup acts on
     what that install built.
+
+    `master` is the inventory name of the master, where a UPF without a `node`
+    runs, and `nodes` maps the inventory name of every cluster node to its
+    default-route interface. A network's host side stays on the master wherever
+    its UPFs run, so a UPF on another node uses the master's gateway addresses
+    over the L2 the two nodes share; only the interface is that node's own.
     """
     core = _dict(core, "core")
     ran_subnets = _dict(ran_subnets, "ran_subnets")
@@ -390,13 +468,18 @@ def resolve_upf_networks(core, default_iface="", ran_subnets=None, strict=True):
     # typo rather than something to build.
     usage = {}  # network name -> {"role": ..., "mode": ..., "users": [...]}
     sides_by_instance = {}
+    node_by_instance = {}  # instance -> (node, whether it is not the master)
     for inst_name in sorted(instances_raw):
         mode, sides = _instance_sides(inst_name, instances_raw[inst_name], default_mode)
         sides_by_instance[inst_name] = (mode, sides)
+        node, remote = _instance_node(inst_name, _dict(instances_raw[inst_name], "core.upf.instances.%s" % inst_name), mode, master, nodes, strict)
+        node_by_instance[inst_name] = (node, remote)
         for role, side in sides.items():
             net = side["network"]
             if net not in networks_raw and net not in _NETWORK_DEFAULTS:
                 _err("core.upf.instances.%s.%s.network" % (inst_name, role), "'%s' is not defined in core.networks" % net)
+            if side["iface"] and not remote:
+                _err("core.upf.instances.%s.%s.iface" % (inst_name, role), "only applies to a UPF on a node other than the master; set core.networks.%s.iface" % net)
             use = usage.setdefault(net, {"role": role, "mode": mode, "users": []})
             if use["role"] != role:
                 _err("core.networks.%s" % net, "used as the %s side by '%s' and the %s side by '%s'; a network serves one side" % (use["role"], use["users"][0], role, inst_name))
@@ -409,6 +492,12 @@ def resolve_upf_networks(core, default_iface="", ran_subnets=None, strict=True):
     networks = {}
     for net in sorted(usage):
         networks[net] = _resolve_network(net, networks_raw.get(net), default_iface, usage[net]["role"], usage[net]["mode"], ran_subnets, strict)
+        # Whether the master needs the network's interface: to be its gateway,
+        # or to attach a UPF of its own.
+        networks[net]["on_master"] = networks[net]["host_gateway"] or any(not node_by_instance[u][1] for u in usage[net]["users"])
+        for user in usage[net]["users"]:
+            if node_by_instance[user][1] and networks[net]["attach"] == "host-device":
+                _err("core.networks.%s" % net, "host-device is only supported for a UPF on the master, but '%s' runs on '%s'; use macvlan" % (user, node_by_instance[user][0]))
     # A network's name becomes a macvlan interface the host creates, so it
     # must not collide with an interface any network attaches through.
     taken = {n[k] for n in networks.values() for k in ("iface", "parent") if n[k]}
@@ -463,7 +552,15 @@ def resolve_upf_networks(core, default_iface="", ran_subnets=None, strict=True):
         pools[inst_name] = pool
         dnn = _dnn(raw.get("dnn", _DEFAULT_DNN), path + ".dnn")
 
-        resolved = {"name": inst_name, "builtin": inst_name == _BUILTIN, "mode": mode, "ue_ip_pool": str(pool), "dnn": dnn}
+        resolved = {"name": inst_name, "builtin": inst_name == _BUILTIN, "mode": mode, "ue_ip_pool": str(pool), "dnn": dnn,
+                    "node": node_by_instance[inst_name][0], "remote": node_by_instance[inst_name][1], "slice": None}
+        if raw.get("slice") is not None:
+            if inst_name == _BUILTIN:
+                _err(path + ".slice", "the slice of the built-in UPF is provisioned with the core, from core.values_file")
+            if _dnn_network_identifier(dnn) != dnn:
+                _err(path + ".dnn", "%r carries an Operator Identifier, which the SD-Core webui refuses for a slice; "
+                     "use the Network Identifier %r" % (dnn, _dnn_network_identifier(dnn)))
+            resolved["slice"] = _slice(raw["slice"], path + ".slice")
         for role, side in sides.items():
             net = networks[side["network"]]
             subnet = ipaddress.IPv4Network(net["subnet"])
@@ -494,7 +591,8 @@ def resolve_upf_networks(core, default_iface="", ran_subnets=None, strict=True):
                 "subnet": net["subnet"],
                 "gateway": net["gateway"],
                 "host_gateway": net["host_gateway"],
-                "iface": net["parent"],
+                "iface": _node_iface(side, "%s.%s" % (path, role), net, _dict(networks_raw.get(net["name"]), "core.networks.%s" % net["name"]),
+                                     resolved["node"], nodes, strict) if resolved["remote"] else net["parent"],
                 "cni": "vfioveth" if mode == "dpdk" else net["attach"],
                 "resource_name": net["resource_name"] if mode == "dpdk" else None,
             }
@@ -503,6 +601,18 @@ def resolve_upf_networks(core, default_iface="", ran_subnets=None, strict=True):
                 resolved[role]["ran_subnets"] = net["ran_subnets"]
                 resolved[role]["ran_routes"] = net["ran_routes"]
         instances[inst_name] = resolved
+
+    # The SMF picks a UPF by S-NSSAI and DNN alone, so two UPFs that match both
+    # would be picked between arbitrarily.
+    selected = {}
+    for inst_name in sorted(instances):
+        sl = instances[inst_name]["slice"]
+        if not sl:
+            continue
+        key = (sl["sst"], sl["sd"].lower(), _dnn_key(instances[inst_name]["dnn"]))
+        if key in selected:
+            _err("core.upf.instances.%s.slice" % inst_name, "has the S-NSSAI and DNN of '%s'; the SMF selects a UPF by these, so they must differ" % selected[key])
+        selected[key] = inst_name
 
     # With IMS the built-in UPF serves the 'ims' DNN from core.ims.ue_ip_pool_ims
     # next to its own pool, so that DNN and pool must not be configured twice.
@@ -535,4 +645,7 @@ def network_prefix(value):
 
 class FilterModule(object):
     def filters(self):
-        return {"resolve_upf_networks": resolve_upf_networks, "network_prefix": network_prefix}
+        return {
+            "resolve_upf_networks": resolve_upf_networks,
+            "network_prefix": network_prefix,
+        }

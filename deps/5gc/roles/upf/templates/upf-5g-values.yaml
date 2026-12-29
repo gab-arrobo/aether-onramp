@@ -3,95 +3,196 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+# Values of the sd-core Helm Chart for one additional UPF: only the UPF and the
+# simapp that provisions its slice, with everything else of the chart disabled.
+omec-control-plane:
+  enable4G: false
+5g-control-plane:
+  enable5G: false
+5g-ran-sim:
+  enable: false
+
+# Override values for omec-sub-provision Helm Chart
+# https://github.com/omec-project/sdcore-helm-charts/blob/main/omec-sub-provision/values.yaml
+# This simapp provisions the subscribers, device group and network slice of the
+# UPF in the core's webui, as that of the core does for the built-in UPF.
+omec-sub-provision:
+  enable: {{ upf.slice | ternary('true', 'false') }}
+{% if upf.slice %}
+{% set slice = core.upf.instances[upf.name].slice %}
+{% set plmn = slice.plmn | default({'mcc': '001', 'mnc': '01'}) %}
+  resources:
+    enabled: false
+  config:
+    simapp:
+      podAnnotations:
+        # Restarts simapp on every install, so that it provisions a core that was
+        # reinstalled since: it only sends its configuration when it starts or changes.
+        onramp.aetherproject.org/provisioned-at: {{ provisioned_at | to_json }}
+      cfgFiles:
+        simapp.yaml:
+          configuration:
+            sub-provision-endpt:
+              addr: webui.aether-5gc.svc.cluster.local
+            subscribers:
+            - ueId-start: {{ slice['imsi-start'] | to_json }}
+              ueId-end: {{ slice['imsi-end'] | to_json }}
+              plmnId: {{ (plmn.mcc ~ plmn.mnc) | to_json }}
+              opc: {{ slice.opc | to_json }}
+              op: ""
+              key: {{ slice.key | to_json }}
+              sequenceNumber: {{ slice.sequenceNumber | to_json }}
+            device-groups:
+            - name: "aether-upf-{{ upf.name }}"
+              imsi-start: {{ slice['imsi-start'] | to_json }}
+              imsi-end: {{ slice['imsi-end'] | to_json }}
+{% if slice['msisdn-start'] is defined %}
+              msisdn-start: {{ slice['msisdn-start'] | to_json }}
+              msisdn-end: {{ slice['msisdn-end'] | to_json }}
+{% endif %}
+              ip-domain-name: "aether-upf-{{ upf.name }}"
+              ip-domains:
+                - dnn: {{ upf.dnn | to_json }}
+                  dns-primary: "8.8.8.8"
+                  mtu: 1456
+                  ue-ip-pool: {{ upf.ue_ip_pool | to_json }}
+                  ue-dnn-qos:
+                    dnn-mbr-downlink: 1000
+                    dnn-mbr-uplink: 1000
+                    bitrate-unit: Mbps
+                    traffic-class:
+                      name: "platinum"
+                      qci: 9
+                      arp: 6
+                      pdb: 300
+                      pelr: 6
+              site-info: "enterprise"
+            network-slices:
+            - name: "aether-upf-{{ upf.name }}"
+              slice-id:
+                sst: {{ slice.sst }}
+{% if slice.sd is defined %}
+                sd: {{ slice.sd | to_json }}
+{% endif %}
+              site-device-group:
+              - "aether-upf-{{ upf.name }}"
+              application-filtering-rules:
+              - rule-name: "ALLOW-ALL"
+                priority: 250
+                action: "permit"
+                endpoint: "0.0.0.0/0"
+                traffic-class:
+                  qci: 9
+                  arp: 6
+              site-info:
+                gNodeBs:
+{% for gnb in slice.gnbs | default([{'name': 'gnb1', 'tac': 1}, {'name': 'gnb2', 'tac': 2}]) %}
+                - name: {{ gnb.name | to_json }}
+                  tac: {{ gnb.tac }}
+{% endfor %}
+                plmn:
+                  mcc: {{ plmn.mcc | to_json }}
+                  mnc: {{ plmn.mnc | to_json }}
+                site-name: "enterprise"
+                upf:
+                  upf-name: "upf.aether-upf-{{ upf.name }}.svc.cluster.local"
+                  upf-port: 8805
+{% endif %}
+
 # Override values for omec-user-plane Helm Chart
 # https://github.com/omec-project/sdcore-helm-charts/blob/main/bess-upf/values.yaml
-enable: true
-# Schedule the UPF on the node labelled node-role.aetherproject.org/upf=true
-# (the master), as the built-in UPF is: its routes below, the interfaces its
-# networks attach to and its route and NAT unit all come from that node, where
-# these values are rendered.
-nodeSelectors:
-  enabled: true
-resources:
-  enabled: false
-# images:
-#   repository: ""
-#   tags:
-#     bess: <bess image tag>
-#     pfcpiface: <pfcp image tag>
-#     tools: <aether-pod-init image tag>
-config:
-  upf:
-    name: "aether-upf"
-    sriov:
-      enabled: {{ (upf.mode == 'dpdk') | ternary('true', 'false') }}
-    hugepage:
-      enabled: {{ (upf.mode == 'dpdk') | ternary('true', 'false') }}
-    routes:
-      - to: {{ ansible_default_ipv4.address }}
-        via: 169.254.1.1
+omec-user-plane:
+  enable: true
+  # Schedule the UPF on the node labelled node-role.aetherproject.org/upf=true
+  # (the master), as the built-in UPF is, or on the instance's `node`. The node
+  # routes below and the interfaces its networks attach to are those of that node
+  # (upf_node); the gateways are on the master, or external.
+  nodeSelectors:
+    enabled: true
+{% if upf.remote %}
+    label: kubernetes.io/hostname
+    value: {{ upf_node_label | to_json }}
+{% endif %}
+  resources:
+    enabled: false
+  # images:
+  #   repository: ""
+  #   tags:
+  #     bess: <bess image tag>
+  #     pfcpiface: <pfcp image tag>
+  #     tools: <aether-pod-init image tag>
+  config:
+    upf:
+      name: "aether-upf"
+      sriov:
+        enabled: {{ (upf.mode == 'dpdk') | ternary('true', 'false') }}
+      hugepage:
+        enabled: {{ (upf.mode == 'dpdk') | ternary('true', 'false') }}
+      routes:
+        - to: {{ upf_node.ansible_default_ipv4.address }}
+          via: 169.254.1.1
 {# The node reaches its pods from its node-ip (ansible_host, as in the rke2 config), which can differ from
-   the default-route address. Without this route the replies to it, such as the bessd liveness probe, would
-   follow the ran_subnet route into the access network whenever ran_subnet holds the node-ip. #}
-{% set upf_node_ip = ansible_host | default('', true) | string %}
-{% if upf_node_ip is match('^[0-9]+(\\.[0-9]+){3}$') and not upf_node_ip.startswith('127.') and upf_node_ip != ansible_default_ipv4.address %}
-      - to: {{ upf_node_ip }}
-        via: 169.254.1.1
+     the default-route address. Without this route the replies to it, such as the bessd liveness probe, would
+     follow the ran_subnet route into the access network whenever ran_subnet holds the node-ip. #}
+{% set upf_node_ip = upf_node.ansible_host | default('', true) | string %}
+{% if upf_node_ip is match('^[0-9]+(\\.[0-9]+){3}$') and not upf_node_ip.startswith('127.') and upf_node_ip != upf_node.ansible_default_ipv4.address %}
+        - to: {{ upf_node_ip }}
+          via: 169.254.1.1
 {% endif %}
 {# The chart routes ran.subnet (the first gNB network) via the access gateway. Every other gNB network gets a
-   route here via its gateway, and so does the first when it names its own router: these routes are added
-   after the ran.subnet one, so a replace for the same prefix wins. #}
+     route here via its gateway, and so does the first when it names its own router: these routes are added
+     after the ran.subnet one, so a replace for the same prefix wins. #}
 {% for ran_route in upf.access.ran_routes %}
 {% if not (loop.first and ran_route.gateway == upf.access.gateway) %}
-      - to: {{ ran_route.subnet }}
-        via: {{ ran_route.gateway }}
+        - to: {{ ran_route.subnet }}
+          via: {{ ran_route.gateway }}
 {% endif %}
 {% endfor %}
-    ran:
-      subnet: {{ upf.access.ran_subnet }} # Subnet for the gNB network
-    access:
-      ipam: static
-      cniPlugin: {{ upf.access.cni }}
+      ran:
+        subnet: {{ upf.access.ran_subnet }} # Subnet for the gNB network
+      access:
+        ipam: static
+        cniPlugin: {{ upf.access.cni }}
 {% if upf.mode == 'dpdk' %}
-      resourceName: {{ upf.access.resource_name | to_json }}
+        resourceName: {{ upf.access.resource_name | to_json }}
 {% endif %}
-      iface: {{ upf.access.iface }}
-      gateway: {{ upf.access.gateway }}
-      ip: {{ upf.access.ip_cidr }}
-    core:
-      ipam: static
-      cniPlugin: {{ upf.core.cni }}
+        iface: {{ upf.access.iface }}
+        gateway: {{ upf.access.gateway }}
+        ip: {{ upf.access.ip_cidr }}
+      core:
+        ipam: static
+        cniPlugin: {{ upf.core.cni }}
 {% if upf.mode == 'dpdk' %}
-      resourceName: {{ upf.core.resource_name | to_json }}
+        resourceName: {{ upf.core.resource_name | to_json }}
 {% endif %}
-      iface: {{ upf.core.iface }}
-      gateway: {{ upf.core.gateway }}
-      ip: {{ upf.core.ip_cidr }}
-    closedLoop: {{ core.closed_loop | default('false') | lower }}
-    cfgFiles:
-      upf.jsonc:
-        mode: {{ upf.mode }}
-        hwcksum: true
-        log_level: "info"
-        measure_upf: true
-        measure_flow: true
-        gtppsc: true        # Extension header enabled in 5G.
-        # DDP is INTEL NIC's specific feature (supported in E810 series)
-        # which helps to improve UPF packet processing performance.
-        # For more details on DDP feature and its usage please refer
-        # "https://www.intel.com/content/www/us/en/download/19660/intel-ethernet-800-series-dynamic-device-personalization-ddp-for-telecommunication-comms-package.html"
-        ddp: false          # this parameter is only used/relevant when deploying the UPF in 'dpdk' mode
-        cpiface:
-          hostname: "upf"
-          #http_port: "8080"
-          enable_ue_ip_alloc: true    # If true, UPF allocates addresses from the pool of the session's DNN
-          ue_ip_pools:                # One pool per DNN, used if enable_ue_ip_alloc=true
-            - dnn: {{ upf.dnn | default('internet') | to_json }}
-              pool: {{ upf.ue_ip_pool | to_json }}
-        slice_rate_limit_config:       # Slice-level rate limiting
-          # Uplink
-          n6_bps: 10000000000          # 10Gbps
-          n6_burst_bytes: 12500000     # 10ms * 10Gbps
-          # Downlink
-          n3_bps: 10000000000          # 10Gbps
-          n3_burst_bytes: 12500000     # 10ms * 10Gbps
+        iface: {{ upf.core.iface }}
+        gateway: {{ upf.core.gateway }}
+        ip: {{ upf.core.ip_cidr }}
+      closedLoop: {{ core.closed_loop | default('false') | lower }}
+      cfgFiles:
+        upf.jsonc:
+          mode: {{ upf.mode }}
+          hwcksum: true
+          log_level: "info"
+          measure_upf: true
+          measure_flow: true
+          gtppsc: true        # Extension header enabled in 5G.
+          # DDP is INTEL NIC's specific feature (supported in E810 series)
+          # which helps to improve UPF packet processing performance.
+          # For more details on DDP feature and its usage please refer
+          # "https://www.intel.com/content/www/us/en/download/19660/intel-ethernet-800-series-dynamic-device-personalization-ddp-for-telecommunication-comms-package.html"
+          ddp: false          # this parameter is only used/relevant when deploying the UPF in 'dpdk' mode
+          cpiface:
+            hostname: "upf"
+            #http_port: "8080"
+            enable_ue_ip_alloc: true    # If true, UPF allocates addresses from the pool of the session's DNN
+            ue_ip_pools:                # One pool per DNN, used if enable_ue_ip_alloc=true
+              - dnn: {{ upf.dnn | default('internet') | to_json }}
+                pool: {{ upf.ue_ip_pool | to_json }}
+          slice_rate_limit_config:       # Slice-level rate limiting
+            # Uplink
+            n6_bps: 10000000000          # 10Gbps
+            n6_burst_bytes: 12500000     # 10ms * 10Gbps
+            # Downlink
+            n3_bps: 10000000000          # 10Gbps
+            n3_burst_bytes: 12500000     # 10ms * 10Gbps

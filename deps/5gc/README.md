@@ -143,12 +143,13 @@ case or with an Operator Identifier (`ims.mnc001.mcc001.gprs`), which the UPF
 treats as the same DNN, and no `ue_ip_pool` may overlap the IMS pool.
 `default` is the built-in UPF
 deployed with the core and always exists. Every other instance is deployed by
-`make 5gc-upf-install` as
-its own `bess-upf` release in namespace `aether-upf-<name>`, together with a
-unit (`aether-upf-<name>-routes.service`) carrying its UE pool route and NAT.
+`make 5gc-upf-install` as its own release of the `sd-core` chart
+(`core.helm`), with only the UPF and its simapp enabled, in namespace
+`aether-upf-<name>`, together with a unit (`aether-upf-<name>-routes.service`)
+carrying its UE pool route and NAT.
 Like the built-in UPF, it runs on the node labelled
-`node-role.aetherproject.org/upf=true` (the master), whose interfaces and
-addresses its networks and routes are built from; on a cluster not provisioned
+`node-role.aetherproject.org/upf=true` (the master), unless its `node` names
+another one (see below); on a cluster not provisioned
 by OnRamp, give that label to the node the playbook runs on as master.
 `make aether-add-upfs` first runs `5gc-router-install`, which builds any
 network the new instance needs; `make aether-remove-upfs` removes the
@@ -168,6 +169,80 @@ core:
         core:   { network: n6b, ip: 10.80.0.5 }
         ue_ip_pool: 172.248.0.0/16
 ```
+
+#### A UPF on another node, and its slice
+
+`node` and `slice` apply to every instance but `default`:
+
+```yaml
+core:
+  upf:
+    instances:
+      "1":
+        node: node2                     # inventory name, in [worker_nodes] or [master_nodes]
+        access: { ip: 192.168.252.6 }
+        core:   { ip: 192.168.250.6, iface: ens8 }   # iface: only if node2's NIC has another name
+        ue_ip_pool: 192.168.101.0/24
+        slice:
+          sst: 2
+          sd: "010205"                  # quoted; leave out for a slice without SD
+          imsi-start: "001010100007600"
+          imsi-end: "001010100007699"
+          msisdn-start: "msisdn-9000000101"   # optional; one MSISDN for every IMSI
+          msisdn-end: "msisdn-9000000200"
+          opc: "981d464c7c52eb6e5036234984ad0bcf"
+          key: "5122250214c33e723a5dd523fc145fc0"
+          sequenceNumber: "16f3b3f70fc2"
+```
+
+With a `node`, the pod is scheduled there and attaches through that node's
+interface: the side's `iface`, else the network's, else that node's
+default-route interface. Everything else stays on the master: it remains the
+gateway of the networks whose `gateway` is `host`, and keeps the UE pool route
+and the NAT. The UPF therefore reaches its gateways over the LAN, so the
+interfaces of the master and of `node` must be on one L2 that accepts the
+additional MAC addresses of macvlan (on VMs, allow promiscuous mode or MAC
+changes on the virtual switch), and the UPF's traffic crosses the master.
+To keep it off the master, give the UPF networks with an external `gateway`.
+`dpdk` and `host-device` are only supported on the master, and a `vlan`
+interface has to exist on the node already. GRO is turned off on the node's
+interfaces (for a VLAN, on the one beneath it) by `aether-upf-gro.service`
+while the UPF is installed.
+
+With a `slice`, the release also has a simapp. As the simapp of the core does
+for the built-in UPF, it creates the subscribers, and a device group and a
+network slice both named `aether-upf-<name>`, in the core's webui. `plmn` (`{mcc, mnc}`) and `gnbs` (a
+list of `{name, tac}`) default to those of the built-in UPF's slice; the rest of
+its configuration, such as the QoS, is in `core.upf.values_file`.
+Without a `slice` the UPF is deployed but gets no traffic until it is bound in
+the webui by hand. Note that:
+
+- The SMF selects a UPF by S-NSSAI and DNN only, not by site or gNB, so each
+  UPF needs its own combination. The gNB and the UE must use that S-NSSAI.
+- Give each UPF IMSIs of its own. A subscriber is bound to one slice, and
+  nothing checks for overlaps: the last simapp to provision an IMSI wins. The
+  default core uses 001010100007500-001010100007599.
+- simapp does not change a subscriber that exists, so a new `key` or `opc` only
+  applies to new IMSIs; delete the old subscribers in the webui first.
+- `make 5gc-upf-uninstall` removes the simapp, the slice and the device group.
+  The subscribers stay in the core, without a slice.
+- Reinstalling the core from scratch (`make 5gc-core-reset`, also part of
+  `make 5g-test` and `make 5g-core-test`) deletes all of this with the rest of
+  its data. Run `make aether-add-upfs` afterwards: it restarts each simapp,
+  which provisions the new core.
+- The `dnn` of a UPF with a `slice` must be a Network Identifier alone: the
+  webui refuses one with an Operator Identifier (`.mnc<MNC>.mcc<MCC>.gprs`).
+- The webui is expected without authentication, as the core deploys it.
+- The IMS takes its subscribers from the core's values file, so it does not
+  see the IMSIs of a `slice`.
+
+Run `make aether-remove-upfs` before removing an instance.
+
+UPFs installed by an OnRamp that used the `bess-upf` chart have to be removed
+with `make aether-remove-upfs` before they are installed again. Remove
+`core.upf.helm`, since the chart is now that of `core.helm`, and in a
+`core.upf.values_file` of your own, move what it holds under `omec-user-plane`
+and add the rest of `roles/upf/templates/upf-5g-values.yaml`.
 
 The install refuses configurations that cannot work rather than deploying
 them: a gateway outside its subnet, `host-device` with the host as gateway,

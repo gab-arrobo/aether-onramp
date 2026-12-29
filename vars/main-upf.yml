@@ -32,10 +32,6 @@ core:
     chart_version: 6.2.2
   upf:
     mode: af_packet      # Options: af_packet or dpdk
-    helm:
-      local_charts: false
-      chart_ref: oci://ghcr.io/omec-project/bess-upf
-      chart_version: 6.2.2
     values_file: "deps/5gc/roles/upf/templates/upf-5g-values.yaml"
     instances:
       default:
@@ -44,6 +40,17 @@ core:
         access: { ip: "192.168.252.6" }
         core:   { ip: "192.168.250.6" }
         ue_ip_pool: "192.168.101.0/24"
+        # node: node2          # [worker_nodes] host to run on; the master when unset
+        slice:                 # provisioned by a simapp that 5gc-upf-install deploys with the UPF
+          sst: 2               # S-NSSAI and subscribers of deps/gnbsim/config/gnbsim-upf-2.yaml
+          sd: "010205"
+          imsi-start: "001010100007600"   # none that the core provisions itself
+          imsi-end: "001010100007699"
+          msisdn-start: "msisdn-9000000101"
+          msisdn-end: "msisdn-9000000200"
+          opc: "981d464c7c52eb6e5036234984ad0bcf"
+          key: "5122250214c33e723a5dd523fc145fc0"
+          sequenceNumber: "16f3b3f70fc2"
   amf:
     ip: "10.76.28.113"
     # external_traffic_policy: Local  # Options: Cluster or Local
